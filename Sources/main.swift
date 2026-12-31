@@ -551,7 +551,11 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let level = min(boostLevel, Double(maxEDR))
 
         let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
-        window.level = .screenSaver
+        // Sit above every other window, including third-party input-method
+        // candidate panels, which use high window levels and showed grey next
+        // to the boosted desktop. The overlay is transparent, ignores mouse
+        // events, and only multiplies, so covering system UI blocks nothing.
+        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.maximumWindow)))
         window.backgroundColor = .clear
         window.isOpaque = false
         window.hasShadow = false
