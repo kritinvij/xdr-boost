@@ -57,6 +57,7 @@ class XDRApp: NSObject, NSApplicationDelegate {
     var boostLevel: Double = 2.0
     var hotkeyRef: EventHotKeyRef?
     var watchdogTimer: Timer?
+    var overlayRefreshTimer: Timer?
 
     var screenshotMonitor: Any?
     var suppressedForScreenshot = false
@@ -225,6 +226,7 @@ class XDRApp: NSObject, NSApplicationDelegate {
             if let overlay = overlays[id] {
                 if !overlay.window.isVisible {
                     overlay.window.orderFrontRegardless()
+                    overlay.view.draw()
                     fputs("\(context) — overlay restored on \(screen.localizedName)\n", stderr)
                 }
             } else {
@@ -232,6 +234,27 @@ class XDRApp: NSObject, NSApplicationDelegate {
                 fputs("\(context) — overlay created on \(screen.localizedName)\n", stderr)
             }
         }
+        if overlays.isEmpty { stopOverlayRefresh() } else { startOverlayRefresh() }
+    }
+
+    // About 1.5 s after an overlay stops presenting, macOS frees the
+    // full-screen composite behind its multiply filter and the boost vanishes
+    // while EDR headroom still reads as active. Presenting the tiny frame at
+    // 2 Hz keeps it well inside that window. Common modes keep it running
+    // during menu tracking.
+    func startOverlayRefresh() {
+        guard overlayRefreshTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.overlays.values.forEach { $0.view.draw() }
+        }
+        timer.tolerance = 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        overlayRefreshTimer = timer
+    }
+
+    func stopOverlayRefresh() {
+        overlayRefreshTimer?.invalidate()
+        overlayRefreshTimer = nil
     }
 
     @objc func handleDisplayChange() {
@@ -403,7 +426,14 @@ class XDRApp: NSObject, NSApplicationDelegate {
         boostView.colorPixelFormat = .rgba16Float
         boostView.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
         boostView.layer?.isOpaque = false
-        boostView.preferredFramesPerSecond = 10
+        // The boost is one uniform colour, so render it into a tiny drawable
+        // that the layer stretches across the screen instead of a pool of
+        // full-resolution float buffers. Frames come from the overlay refresh
+        // timer and from level changes rather than the view's own display link.
+        boostView.isPaused = true
+        boostView.enableSetNeedsDisplay = false
+        boostView.autoResizeDrawable = false
+        boostView.drawableSize = CGSize(width: 16, height: 16)
         boostView.clearColor = MTLClearColor(red: level, green: level, blue: level, alpha: 1.0)
         if let layer = boostView.layer as? CAMetalLayer {
             layer.wantsExtendedDynamicRangeContent = true
@@ -418,6 +448,7 @@ class XDRApp: NSObject, NSApplicationDelegate {
         // Pin the window to this display's frame so it never drifts onto another screen
         window.setFrame(frame, display: false)
         window.orderFrontRegardless()
+        boostView.draw()
 
         return Overlay(window: window, view: boostView, maxEDR: maxEDR)
     }
@@ -433,6 +464,7 @@ class XDRApp: NSObject, NSApplicationDelegate {
     }
 
     func deactivate() {
+        stopOverlayRefresh()
         for overlay in overlays.values { overlay.window.orderOut(nil) }
         overlays.removeAll()
         updateStatusUI()
