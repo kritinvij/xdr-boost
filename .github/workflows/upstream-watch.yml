@@ -1,0 +1,38 @@
+# Opens an issue when levelsio/xdr-boost has commits this fork lacks, so they
+# get reviewed and merged. It keeps one open issue and updates it each week.
+name: Upstream watch
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"  # Mondays 09:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open or update the upstream issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          compare="repos/$REPO/compare/main...levelsio:main"
+          ahead=$(gh api "$compare" --jq .ahead_by)
+          if [ "$ahead" = "0" ]; then
+            echo "The fork has every upstream commit."
+            exit 0
+          fi
+          commits=$(gh api "$compare" --jq '.commits[] | "- " + .sha[0:7] + " " + (.commit.message | split("\n")[0])')
+          title="Upstream has $ahead new commits"
+          body=$(printf 'levelsio/xdr-boost has %s commits that this fork lacks:\n\n%s\n\nReview them, then follow "Pull in upstream changes" in the README.\n' "$ahead" "$commits")
+          number=$(gh issue list -R "$REPO" --state open --search 'in:title "Upstream has"' --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue edit "$number" -R "$REPO" --title "$title" --body "$body"
+          else
+            gh issue create -R "$REPO" --title "$title" --body "$body"
+          fi
