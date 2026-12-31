@@ -203,13 +203,25 @@ class XDRApp: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(handleDisplayChange),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
+    }
 
-        // Watchdog: every 3 seconds, make sure each XDR display has a visible overlay.
-        // This handles sleep/wake, lid close/open, lock/unlock — all of them
-        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+    // Watchdog: every 3 seconds, make sure each XDR display has a visible overlay.
+    // This handles sleep/wake, lid close/open, lock/unlock — all of them.
+    // It runs only while boost is wanted, so the idle app never wakes the CPU.
+    func startWatchdog() {
+        guard watchdogTimer == nil else { return }
+        let timer = Timer(timeInterval: 3.0, repeats: true) { [weak self] _ in
             guard let self = self, self.shouldBeActive, !self.suppressedForScreenshot else { return }
             self.syncOverlays(context: "Watchdog")
         }
+        timer.tolerance = 1.0  // lets macOS coalesce the wakeup with others
+        RunLoop.main.add(timer, forMode: .common)
+        watchdogTimer = timer
+    }
+
+    func stopWatchdog() {
+        watchdogTimer?.invalidate()
+        watchdogTimer = nil
     }
 
     /// Matches overlays to the connected XDR displays: drops overlays whose display
@@ -455,6 +467,7 @@ class XDRApp: NSObject, NSApplicationDelegate {
 
     func activate() {
         syncOverlays(context: "XDR ON")
+        startWatchdog()
         updateStatusUI()
         if overlays.isEmpty {
             fputs("XDR ON — no XDR display connected, boost applies when one appears\n", stderr)
@@ -464,6 +477,7 @@ class XDRApp: NSObject, NSApplicationDelegate {
     }
 
     func deactivate() {
+        stopWatchdog()
         stopOverlayRefresh()
         for overlay in overlays.values { overlay.window.orderOut(nil) }
         overlays.removeAll()
