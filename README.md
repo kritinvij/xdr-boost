@@ -21,7 +21,8 @@ Compared with upstream, this fork uses fewer resources and is more reliable:
 
 This fork has more controls:
 
-- `xdr-boost --on` starts with the boost on. Without the flag, the app starts with the boost off. A level such as `1.5` can go before or after the flag.
+- The app starts with the boost on, so a login item brings it back after a restart. `xdr-boost --off` starts it off. A level such as `1.5` can go before or after the flag.
+- Pause on Battery, on by default, turns the boost off while the Mac runs on battery. It turns the boost back on with power, unless you turned it off yourself.
 - The last level picked from the menu survives a restart. A level on the command line overrides it for that run.
 - Start at Login appears in the menu on macOS 13 or later, when you install with `make install-app`. A bare binary from `make build` hides it, because login items need an app bundle.
 
@@ -39,7 +40,7 @@ On macOS 27, the overlay can't lift pixels above standard white, so the screen s
 
 - Each XDR display gets an invisible 1-point square in its bottom-left corner. The square unlocks the extra brightness range.
 - The app scales the display's gamma table, the color curve applied to everything on screen. Full-screen video gets the boost too.
-- The menu lists Low, Medium, High, and Max. On the command line, a level can be 1.0 to 1.6.
+- The menu lists Low, Medium, High, and Max. On the command line, a level can be 1.0 to 3.0.
 - Screenshots don't include the boost, so the app never asks for Input Monitoring.
 - macOS puts the original gamma table back when the app quits, even after a crash.
 - `--multiply` forces the overlay method, to check whether a later macOS release lets the overlay brighten the screen.
@@ -53,6 +54,8 @@ make install-app
 The command builds "XDR Boost.app" with an ad-hoc signature, quits any running copy, copies the app to /Applications, and opens it. Each build with changed code gets a new ad-hoc signature. On macOS 26 and earlier, macOS then asks for the Input Monitoring grant again after you install it. `make uninstall-app` quits the app and deletes it.
 
 ### Pull in upstream changes
+
+A weekly GitHub Action opens an issue in this fork when upstream has commits the fork lacks. It needs Issues and Actions turned on in the fork's settings.
 
 Run these commands from a clone of this fork to list the upstream commits it lacks:
 
