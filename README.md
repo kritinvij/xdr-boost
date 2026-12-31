@@ -50,7 +50,7 @@ On macOS 27, the overlay can't lift pixels above standard white, so the screen s
 make install-app
 ```
 
-The command builds "XDR Boost.app" with an ad-hoc signature, quits any running copy, copies the app to /Applications, and opens it. Each build with changed code gets a new ad-hoc signature, so macOS asks for the Input Monitoring grant again after you install it. `make uninstall-app` quits the app and deletes it.
+The command builds "XDR Boost.app" with an ad-hoc signature, quits any running copy, copies the app to /Applications, and opens it. Each build with changed code gets a new ad-hoc signature. On macOS 26 and earlier, macOS then asks for the Input Monitoring grant again after you install it. `make uninstall-app` quits the app and deletes it.
 
 ### Pull in upstream changes
 
