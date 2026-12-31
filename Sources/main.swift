@@ -203,6 +203,28 @@ class XDRApp: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(handleDisplayChange),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
+
+        // Restore right after wake or unlock instead of waiting up to 3 s for the watchdog
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didWakeNotification,
+                     NSWorkspace.screensDidWakeNotification,
+                     NSWorkspace.sessionDidBecomeActiveNotification] {
+            workspace.addObserver(self, selector: #selector(handleWake), name: name, object: nil)
+        }
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(handleWake),
+            name: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil)
+    }
+
+    @objc func handleWake(_ notification: Notification) {
+        guard shouldBeActive else { return }
+        fputs("\(notification.name.rawValue) — checking overlays\n", stderr)
+        // Displays can still be reconfiguring right at wake, so give them a moment
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self = self, self.shouldBeActive, !self.suppressedForScreenshot else { return }
+            self.syncOverlays(context: "Wake")
+            self.overlays.values.forEach { $0.view.draw() }
+        }
     }
 
     // Watchdog: every 3 seconds, make sure each XDR display has a visible overlay.
