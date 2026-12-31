@@ -79,8 +79,10 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         device = dev
         renderer = Renderer(device: dev)
 
-        if CommandLine.arguments.count > 1, let v = Double(CommandLine.arguments[1]) {
-            // The upper bound is applied per display, since each has its own EDR headroom.
+        // The level can sit anywhere on the command line, so `--on 3.0` and
+        // `3.0 --on` both work. The upper bound is applied per display, since
+        // each has its own EDR headroom.
+        if let v = CommandLine.arguments.dropFirst().compactMap(Double.init).first {
             boostLevel = max(v, 1.0)
         }
 
@@ -94,6 +96,13 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         fputs("XDR Boost ready — click menu bar icon or press Ctrl+Option+Cmd+V to toggle\n", stderr)
         fputs("Emergency kill: run `xdr-boost --kill` or press Ctrl+Option+Cmd+V\n", stderr)
         logDisplays()
+
+        // `--on` starts with the boost on, for login items and scripts. Without
+        // it the app starts off, so a reboot always gives a normal screen.
+        if CommandLine.arguments.contains("--on") {
+            shouldBeActive = true
+            activate()
+        }
     }
 
     // MARK: - Display selection
