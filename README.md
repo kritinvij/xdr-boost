@@ -37,7 +37,7 @@ The app asks for Input Monitoring the first time the boost turns on. It uses tha
 
 On macOS 27, the overlay can't lift pixels above standard white, so the screen stays as bright as before. The app uses another method there. It follows upstream pull request #14 by sam-xz.
 
-- Each XDR display gets an 8-point bright square in its bottom-left corner. The square unlocks the extra brightness range.
+- Each XDR display gets an invisible 1-point square in its bottom-left corner. The square unlocks the extra brightness range.
 - The app scales the display's gamma table, the color curve applied to everything on screen. Full-screen video gets the boost too.
 - The menu lists Low, Medium, High, and Max. On the command line, a level can be 1.0 to 1.6.
 - Screenshots don't include the boost, so the app never asks for Input Monitoring.
