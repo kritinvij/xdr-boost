@@ -259,6 +259,7 @@ class XDRApp: NSObject, NSApplicationDelegate {
         for (id, screen) in screens {
             if let overlay = overlays[id] {
                 if !overlay.window.isVisible {
+                    overlay.view.draw()
                     overlay.window.orderFrontRegardless()
                     overlay.view.draw()
                     fputs("\(context) — overlay restored on \(screen.localizedName)\n", stderr)
@@ -481,6 +482,8 @@ class XDRApp: NSObject, NSApplicationDelegate {
         window.contentView?.layer?.compositingFilter = "multiply"
         // Pin the window to this display's frame so it never drifts onto another screen
         window.setFrame(frame, display: false)
+        // Draw before showing, so the window never appears without a boost frame
+        boostView.draw()
         window.orderFrontRegardless()
         boostView.draw()
 
