@@ -40,11 +40,82 @@ class Renderer: NSObject, MTKViewDelegate {
     }
 }
 
-/// The boost overlay for one XDR display.
+// MARK: - Boost method
+
+// On macOS 27 the multiply overlay still unlocks EDR headroom, but pixels
+// above SDR white come out clamped, so the screen gets no brighter (tested on
+// an M2 Pro MacBook Pro). There the app scales the display's gamma table
+// instead, and a tiny EDR square keeps the headroom unlocked. `--multiply`
+// forces the overlay method.
+let usesGamma = !CommandLine.arguments.contains("--multiply")
+    && ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
+
+/// The scaled gamma table for one display. macOS restores the ColorSync table
+/// when the process exits, even after a crash or `kill -9`, so only turning the
+/// boost off needs an explicit restore.
+final class GammaBoost {
+    // Entries above 1.0 reach into the EDR headroom. Gains above 1.6 are untested.
+    static let maxGain = 1.6
+    static let sampleCount = 256
+    let display: CGDirectDisplayID
+    private let original: [[CGGammaValue]]
+    private let baseline: [[CGGammaValue]]
+    private var gain: Float = 1
+
+    init?(display: CGDirectDisplayID) {
+        let capacity = max(Int(CGDisplayGammaTableCapacity(display)), Self.sampleCount)
+        guard let original = Self.read(display, capacity: capacity),
+              let baseline = Self.read(display, capacity: Self.sampleCount),
+              baseline[0].count == Self.sampleCount,
+              // A table above 1.0 is already boosted by another app, so using it
+              // as the baseline would compound the boost
+              (original + baseline).allSatisfy({ $0.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1.01 } })
+        else { return nil }
+        self.display = display
+        self.original = original
+        self.baseline = baseline
+    }
+
+    static func read(_ display: CGDirectDisplayID, capacity: Int) -> [[CGGammaValue]]? {
+        var r = [CGGammaValue](repeating: 0, count: capacity), g = r, b = r
+        var count: UInt32 = 0
+        guard CGGetDisplayTransferByTable(display, UInt32(capacity), &r, &g, &b, &count) == .success,
+              count > 1 else { return nil }
+        return [r, g, b].map { Array($0.prefix(Int(count))) }
+    }
+
+    @discardableResult
+    func apply(gain newGain: Double) -> Bool {
+        let g = Float(min(max(newGain, 1), Self.maxGain))
+        let t = baseline.map { $0.map { $0 * g } }
+        guard CGSetDisplayTransferByTable(display, UInt32(Self.sampleCount), t[0], t[1], t[2]) == .success else {
+            return false
+        }
+        gain = g
+        return true
+    }
+
+    /// False after macOS resets the table, for example on wake
+    var isApplied: Bool {
+        guard let now = Self.read(display, capacity: Self.sampleCount),
+              let last = now[0].last, let expected = baseline[0].last else { return false }
+        return abs(last - expected * gain) < 0.005
+    }
+
+    func restore() {
+        _ = CGSetDisplayTransferByTable(display, UInt32(original[0].count), original[0], original[1], original[2])
+        gain = 1
+    }
+}
+
+/// The boost for one XDR display. In multiply mode the window covers the
+/// display. In gamma mode the window is a tiny EDR square and `gamma` boosts.
 struct Overlay {
     let window: NSWindow
     let view: MTKView
     let maxEDR: CGFloat
+    let screenFrame: NSRect
+    let gamma: GammaBoost?
 }
 
 class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -55,8 +126,9 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Shared by every overlay. MTKView.delegate is weak, so the app keeps it alive.
     var renderer: Renderer!
     var shouldBeActive = false  // tracks user intent across sleep/lock cycles and display changes
-    var boostLevel: Double = 2.0
-    let boostLevelKey = "boostLevel"
+    var boostLevel: Double = usesGamma ? 1.5 : 2.0
+    // The two methods use different scales, so each keeps its own saved level
+    let boostLevelKey = usesGamma ? "gammaGain" : "boostLevel"
     var hotkeyRef: EventHotKeyRef?
     var watchdogTimer: Timer?
     var overlayRefreshTimer: Timer?
@@ -84,20 +156,22 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // The last level picked from the menu survives relaunches
         let saved = UserDefaults.standard.double(forKey: boostLevelKey)
-        if saved >= 1.0 { boostLevel = saved }
+        if saved >= 1.0 { boostLevel = usesGamma ? min(saved, GammaBoost.maxGain) : saved }
 
         // A level on the command line overrides it for this run. It can sit
         // anywhere, so `--on 3.0` and `3.0 --on` both work. The upper bound is
-        // applied per display, since each has its own EDR headroom.
+        // applied per display, since each has its own EDR headroom. In gamma
+        // mode the level is the table gain, from 1.0 to 1.6.
         if let v = CommandLine.arguments.dropFirst().compactMap(Double.init).first {
-            boostLevel = max(v, 1.0)
+            boostLevel = usesGamma ? min(max(v, 1.0), GammaBoost.maxGain) : max(v, 1.0)
         }
 
         setupStatusBar()
         registerGlobalHotkey()
         observeSleepWake()
+        fputs(usesGamma ? "Boost method: gamma table\n" : "Boost method: multiply overlay\n", stderr)
         observeScreenshots()
-        if screenshotTap == nil {
+        if screenshotTap == nil && !usesGamma {
             fputs("Screenshot detection needs Input Monitoring access (System Settings > Privacy & Security > Input Monitoring)\n", stderr)
         }
         fputs("XDR Boost ready — click menu bar icon or press Ctrl+Option+Cmd+V to toggle\n", stderr)
@@ -187,7 +261,13 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         levelHeader.isEnabled = false
         menu.addItem(levelHeader)
 
-        let levels: [(String, Double)] = [
+        // Gamma gains scale the display's color curve, so they aren't brightness multiples
+        let levels: [(String, Double)] = usesGamma ? [
+            ("Low", 1.1),
+            ("Medium", 1.25),
+            ("High", 1.5),
+            ("Max", 1.6),
+        ] : [
             ("1.5x — Subtle", 1.5),
             ("2.0x — Normal", 2.0),
             ("3.0x — Bright", 3.0),
@@ -234,7 +314,7 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         // Picks up access granted while running
         observeScreenshots()
-        screenshotPermissionItem.isHidden = screenshotTap != nil
+        screenshotPermissionItem.isHidden = usesGamma || screenshotTap != nil
         if #available(macOS 13, *) {
             loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         }
@@ -316,6 +396,7 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func syncOverlays(context: String) {
         let screens = xdrScreens()
         for (id, overlay) in overlays where screens[id] == nil {
+            overlay.gamma?.restore()
             overlay.window.orderOut(nil)
             overlays[id] = nil
             fputs("\(context) — overlay removed (display gone)\n", stderr)
@@ -328,8 +409,12 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     overlay.view.draw()
                     fputs("\(context) — overlay restored on \(screen.localizedName)\n", stderr)
                 }
-            } else {
-                overlays[id] = makeOverlay(on: screen)
+                if let gamma = overlay.gamma, !gamma.isApplied {
+                    gamma.apply(gain: boostLevel)
+                    fputs("\(context) — gamma boost re-applied on \(screen.localizedName)\n", stderr)
+                }
+            } else if let overlay = makeOverlay(on: screen) {
+                overlays[id] = overlay
                 fputs("\(context) — overlay created on \(screen.localizedName)\n", stderr)
             }
         }
@@ -340,7 +425,8 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // full-screen composite behind its multiply filter and the boost vanishes
     // while EDR headroom still reads as active. Presenting the tiny frame at
     // 2 Hz keeps it well inside that window. Common modes keep it running
-    // during menu tracking.
+    // during menu tracking. In gamma mode the same refresh keeps the EDR
+    // square presenting, so the headroom stays unlocked.
     func startOverlayRefresh() {
         guard overlayRefreshTimer == nil else { return }
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -364,7 +450,8 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Rebuild only overlays whose display left or changed frame (resolution or
         // arrangement). Brightness changes also fire this notification but keep the
         // frame, so those overlays stay put and don't flash.
-        for (id, overlay) in overlays where screens[id].map({ $0.frame != overlay.window.frame }) ?? true {
+        for (id, overlay) in overlays where screens[id].map({ $0.frame != overlay.screenFrame }) ?? true {
+            overlay.gamma?.restore()
             overlay.window.orderOut(nil)
             overlays[id] = nil
             needsSync = true
@@ -393,8 +480,9 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // the permission check.
 
     func observeScreenshots() {
-        // Only create the tap once access exists, so launching never prompts.
-        guard screenshotTap == nil,
+        // Screenshots capture pixels before the gamma table, so gamma mode needs
+        // no hiding. Only create the tap once access exists, so launching never prompts.
+        guard !usesGamma, screenshotTap == nil,
               CGPreflightListenEventAccess() || AXIsProcessTrusted() else { return }
         let keyDownMask = CGEventMask(1 << CGEventType.keyDown.rawValue)
         guard let tap = CGEvent.tapCreate(
@@ -443,7 +531,7 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// the boost for screenshots only matters then. macOS shows its prompt
     /// once per app, so the menu item is the way in after that.
     func requestScreenshotPermissionIfNeeded() {
-        guard screenshotTap == nil, !didRequestScreenshotPermission else { return }
+        guard !usesGamma, screenshotTap == nil, !didRequestScreenshotPermission else { return }
         didRequestScreenshotPermission = true
         _ = CGRequestListenEventAccess()
         watchForScreenshotPermission()
@@ -477,7 +565,7 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func suppressForScreenshot() {
-        guard isActive, !suppressedForScreenshot else { return }
+        guard !usesGamma, isActive, !suppressedForScreenshot else { return }
         suppressedForScreenshot = true
         for overlay in overlays.values { overlay.window.orderOut(nil) }
         fputs("Screenshot detected — overlay hidden\n", stderr)
@@ -579,6 +667,10 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if shouldBeActive {
             // Update in-place — no teardown, no flash
             for overlay in overlays.values {
+                if let gamma = overlay.gamma {
+                    gamma.apply(gain: boostLevel)
+                    continue
+                }
                 let level = min(boostLevel, Double(overlay.maxEDR))
                 overlay.view.clearColor = MTLClearColor(red: level, green: level, blue: level, alpha: 1.0)
                 overlay.view.draw()  // force immediate frame so there's no black gap
@@ -591,10 +683,24 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - XDR Overlay
 
-    func makeOverlay(on screen: NSScreen) -> Overlay {
-        let frame = screen.frame
+    func makeOverlay(on screen: NSScreen) -> Overlay? {
         let maxEDR = screen.maximumPotentialExtendedDynamicRangeColorComponentValue
         let level = min(boostLevel, Double(maxEDR))
+        var gamma: GammaBoost?
+        if usesGamma {
+            guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+                  let session = GammaBoost(display: id) else {
+                fputs("Could not read an unboosted gamma table for \(screen.localizedName). Quit other apps that change display color, then try again.\n", stderr)
+                return nil
+            }
+            gamma = session
+        }
+        // In gamma mode the window is an 8-point square in the bottom-left
+        // corner, mostly hidden by the rounded screen corner. It only keeps
+        // the EDR headroom unlocked.
+        let frame = usesGamma
+            ? NSRect(x: screen.frame.minX, y: screen.frame.minY, width: 8, height: 8)
+            : screen.frame
 
         let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
         // Sit above every other window, including third-party input-method
@@ -607,9 +713,11 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         window.hasShadow = false
         window.ignoresMouseEvents = true
         window.hidesOnDeactivate = false
-        // NOTE: Do NOT set sharingType = .none here. The multiply compositing filter
-        // is still applied during screen capture, and multiplying by an excluded (black)
-        // window makes the entire screenshot/screen go black.
+        // NOTE: Do NOT set sharingType = .none on the multiply overlay. Its
+        // compositing filter is still applied during screen capture, and
+        // multiplying by an excluded (black) window makes the screenshot go
+        // black. The gamma-mode square has no filter, so it stays out of shots.
+        if usesGamma { window.sharingType = .none }
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
 
         // Single MTKView that both triggers EDR and provides the boost
@@ -625,7 +733,8 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         boostView.enableSetNeedsDisplay = false
         boostView.autoResizeDrawable = false
         boostView.drawableSize = CGSize(width: 16, height: 16)
-        boostView.clearColor = MTLClearColor(red: level, green: level, blue: level, alpha: 1.0)
+        let value = usesGamma ? Double(maxEDR) : level
+        boostView.clearColor = MTLClearColor(red: value, green: value, blue: value, alpha: 1.0)
         if let layer = boostView.layer as? CAMetalLayer {
             layer.wantsExtendedDynamicRangeContent = true
         }
@@ -635,15 +744,16 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // the desktop content BEHIND the window, not within it
         boostView.wantsLayer = true
         window.contentView = boostView
-        window.contentView?.layer?.compositingFilter = "multiply"
+        if !usesGamma { window.contentView?.layer?.compositingFilter = "multiply" }
         // Pin the window to this display's frame so it never drifts onto another screen
         window.setFrame(frame, display: false)
         // Draw before showing, so the window never appears without a boost frame
         boostView.draw()
         window.orderFrontRegardless()
         boostView.draw()
+        gamma?.apply(gain: boostLevel)
 
-        return Overlay(window: window, view: boostView, maxEDR: maxEDR)
+        return Overlay(window: window, view: boostView, maxEDR: maxEDR, screenFrame: screen.frame, gamma: gamma)
     }
 
     func activate() {
@@ -652,16 +762,22 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateStatusUI()
         requestScreenshotPermissionIfNeeded()
         if overlays.isEmpty {
-            fputs("XDR ON — no XDR display connected, boost applies when one appears\n", stderr)
+            fputs(xdrScreens().isEmpty
+                ? "XDR ON — no XDR display connected, boost applies when one appears\n"
+                : "XDR ON — no display boosted yet, retrying every 3 seconds\n", stderr)
         } else {
-            fputs("XDR ON — \(boostLevel)x on \(overlays.count) display(s)\n", stderr)
+            let amount = usesGamma ? "gain \(boostLevel)" : "\(boostLevel)x"
+            fputs("XDR ON — \(amount) on \(overlays.count) display(s)\n", stderr)
         }
     }
 
     func deactivate() {
         stopWatchdog()
         stopOverlayRefresh()
-        for overlay in overlays.values { overlay.window.orderOut(nil) }
+        for overlay in overlays.values {
+            overlay.gamma?.restore()
+            overlay.window.orderOut(nil)
+        }
         overlays.removeAll()
         updateStatusUI()
         fputs("XDR OFF\n", stderr)
