@@ -695,11 +695,11 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             gamma = session
         }
-        // In gamma mode the window is an 8-point square in the bottom-left
-        // corner, mostly hidden by the rounded screen corner. It only keeps
-        // the EDR headroom unlocked.
+        // In gamma mode the window is a transparent 1-point square in the
+        // bottom-left corner. An EDR layer on screen keeps the headroom
+        // unlocked even when it draws nothing, so the square stays invisible.
         let frame = usesGamma
-            ? NSRect(x: screen.frame.minX, y: screen.frame.minY, width: 8, height: 8)
+            ? NSRect(x: screen.frame.minX, y: screen.frame.minY, width: 1, height: 1)
             : screen.frame
 
         let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
@@ -733,8 +733,9 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         boostView.enableSetNeedsDisplay = false
         boostView.autoResizeDrawable = false
         boostView.drawableSize = CGSize(width: 16, height: 16)
-        let value = usesGamma ? Double(maxEDR) : level
-        boostView.clearColor = MTLClearColor(red: value, green: value, blue: value, alpha: 1.0)
+        boostView.clearColor = usesGamma
+            ? MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+            : MTLClearColor(red: level, green: level, blue: level, alpha: 1.0)
         if let layer = boostView.layer as? CAMetalLayer {
             layer.wantsExtendedDynamicRangeContent = true
         }
