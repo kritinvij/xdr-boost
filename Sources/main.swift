@@ -460,8 +460,22 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return path.contains("screencaptureui") || path.contains("screenshot")
     }
 
-    func captureUIIsRunning() -> Bool {
-        NSWorkspace.shared.runningApplications.contains { isCaptureUI($0) }
+    /// True while Apple's capture tools show a window above normal app levels.
+    /// screencaptureui stays running between captures with only a status-level
+    /// window, so its process alone kept the boost hidden until the 30 s cap.
+    /// Region and window picks run in /usr/sbin/screencapture, which is not an
+    /// app, so it is matched by window owner name. Owner and layer need no
+    /// Screen Recording access.
+    func captureInProgress() -> Bool {
+        let uiPIDs = Set(NSWorkspace.shared.runningApplications.filter { isCaptureUI($0) }.map { $0.processIdentifier })
+        let minLayer = Int(CGWindowLevelForKey(.screenSaverWindow))
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        return windows.contains { window in
+            guard let layer = window[kCGWindowLayer as String] as? Int, layer >= minLayer else { return false }
+            let pid = window[kCGWindowOwnerPID as String] as? pid_t ?? -1
+            let owner = window[kCGWindowOwnerName as String] as? String ?? ""
+            return uiPIDs.contains(pid) || owner == "screencapture"
+        }
     }
 
     func scheduleScreenshotRestore() {
@@ -478,7 +492,7 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         screenshotRestoreTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] timer in
             guard let self = self else { timer.invalidate(); return }
             ticks += 1
-            if self.captureUIIsRunning() {
+            if self.captureInProgress() {
                 sawCaptureUI = true
                 return  // stay hidden while the capture UI is up
             }
