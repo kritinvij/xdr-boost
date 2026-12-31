@@ -8,7 +8,22 @@ Unlocks the full brightness of your Liquid Retina XDR display beyond the standar
 
 This fork boosts every connected XDR display, whichever display is the main one. Upstream xdr-boost checks only the main display, so it quits with "Display doesn't support XDR" when an external SDR monitor is the main display.
 
-Each XDR display gets its own overlay. An SDR display gets none, because it has no brightness range above standard white. A watchdog checks every 3 seconds for displays that connect, disconnect, or wake from sleep.
+Each XDR display gets its own overlay. An SDR display gets none, because it has no brightness range above standard white. While the boost is on, a watchdog checks every 3 seconds for displays that connect, disconnect, or wake from sleep.
+
+The fork also has these changes. Most come from zooltar/xdr-boost. Each ported commit names its source.
+
+- The app uses about 0.1% CPU and 17 MB with one XDR display, because each overlay draws a 16x16 frame twice a second.
+- The app keeps the boost out of screenshots. It watches for screenshot shortcuts with an event tap, so it needs Input Monitoring. It asks the first time the boost turns on.
+- `--kill` stops only processes named xdr-boost. A second copy exits at launch.
+- The boost comes back right after wake or unlock.
+
+### Install as an app
+
+```bash
+make install-app
+```
+
+The command builds "XDR Boost.app" with an ad-hoc signature, quits any running copy, copies the app to /Applications, and opens it. Each build with changed code gets a new ad-hoc signature, so macOS asks for the Input Monitoring grant again after you install it. `make uninstall-app` quits the app and deletes it.
 
 ### Pull in upstream changes
 
