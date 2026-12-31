@@ -2,6 +2,7 @@ import Cocoa
 import MetalKit
 import Carbon.HIToolbox
 import ServiceManagement
+import IOKit
 import IOKit.ps
 
 // MARK: - Kill switch: `xdr-boost --kill` terminates any running instance
@@ -110,6 +111,34 @@ final class GammaBoost {
     }
 }
 
+/// The built-in panel's SDR white in nits and its EDR headroom. The backlight runs at
+/// white × headroom (matches WindowServer's logged SDR nits); the key is undocumented.
+func builtInWhite() -> (nits: Double, headroom: Double)? {
+    guard let screen = NSScreen.screens.first(where: {
+        guard let id = $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else { return false }
+        return CGDisplayIsBuiltin(id) != 0
+    }) else { return nil }
+    let headroom = Double(screen.maximumExtendedDynamicRangeColorComponentValue)
+    guard headroom > 1 else { return nil }
+
+    var iterator: io_iterator_t = 0
+    guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOMobileFramebufferShim"), &iterator) == KERN_SUCCESS else { return nil }
+    defer { IOObjectRelease(iterator) }
+    var service = IOIteratorNext(iterator)
+    while service != 0 {
+        defer { IOObjectRelease(service); service = IOIteratorNext(iterator) }
+        // Only the framebuffer that drives a backlight carries a nits cap
+        func fixed(_ key: String) -> Double? {
+            (IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?
+                .takeRetainedValue() as? NSNumber).map { $0.doubleValue / 65536 }
+        }
+        guard let cap = fixed("BLNitsCap"), let backlight = fixed("IOMFBBrightnessLevel"),
+              backlight > 0, backlight <= cap * 1.1 else { continue }
+        return (backlight / headroom, headroom)
+    }
+    return nil
+}
+
 /// The boost for one XDR display. In multiply mode the window covers the
 /// display. In gamma mode the window is a tiny EDR square and `gamma` boosts.
 struct Overlay {
@@ -154,7 +183,12 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     var toggleItem: NSMenuItem!
     var shortcutItem: NSMenuItem!
-    var boostItems: [NSMenuItem] = []
+    var levelSlider: NSSlider!
+    var levelLabel: NSTextField!
+    // Read each time the menu opens, since the brightness keys change it
+    var white: (nits: Double, headroom: Double)?
+    // The user tested gamma gains up to 3.0. The multiply overlay keeps upstream's 4x.
+    let maxLevel = usesGamma ? GammaBoost.maxGain : 4.0
 
     var isActive: Bool { !overlays.isEmpty }
 
@@ -324,31 +358,25 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        let levelHeader = NSMenuItem(title: "Brightness Level", action: nil, keyEquivalent: "")
-        levelHeader.isEnabled = false
-        menu.addItem(levelHeader)
-
-        // Gamma gains scale the display's color curve, so they aren't brightness multiples
-        let levels: [(String, Double)] = usesGamma ? [
-            ("Low", 1.3),
-            ("Medium", 1.6),
-            ("High", 2.2),
-            ("Max", 3.0),
-        ] : [
-            ("1.5x — Subtle", 1.5),
-            ("2.0x — Normal", 2.0),
-            ("3.0x — Bright", 3.0),
-            ("4.0x — Max", 4.0),
-        ]
-
-        for (title, level) in levels {
-            let item = NSMenuItem(title: title, action: #selector(setBoostLevel(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = Int(level * 100)
-            item.state = (level == boostLevel) ? .on : .off
-            menu.addItem(item)
-            boostItems.append(item)
-        }
+        // A slider row: the label shows the boosted white in nits, the slider sets the gain
+        let row = NSView(frame: NSRect(x: 0, y: 0, width: 240, height: 46))
+        row.autoresizingMask = [.width]
+        levelLabel = NSTextField(labelWithString: "")
+        levelLabel.font = NSFont.menuFont(ofSize: 0)
+        levelLabel.frame = NSRect(x: 20, y: 25, width: 206, height: 17)
+        levelLabel.autoresizingMask = [.width]
+        row.addSubview(levelLabel)
+        levelSlider = NSSlider(value: boostLevel, minValue: 1.0, maxValue: maxLevel,
+                               target: self, action: #selector(levelSliderChanged(_:)))
+        levelSlider.isContinuous = true
+        levelSlider.controlSize = .small
+        levelSlider.frame = NSRect(x: 18, y: 4, width: 208, height: 18)
+        levelSlider.autoresizingMask = [.width]
+        levelSlider.setAccessibilityLabel("Boost level")
+        row.addSubview(levelSlider)
+        let levelItem = NSMenuItem()
+        levelItem.view = row
+        menu.addItem(levelItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -390,6 +418,24 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         }
         pauseOnBatteryItem.state = pauseOnBattery ? .on : .off
+        white = builtInWhite()
+        levelSlider.doubleValue = boostLevel
+        updateLevelLabel()
+    }
+
+    /// A step-wedge test showed the gain scales light linearly up to the headroom.
+    /// Past it light grays clip to white, so the label says "max", not more nits.
+    func updateLevelLabel() {
+        let gain = String(format: "%g×", boostLevel)
+        guard let white else {
+            levelLabel.stringValue = "Brightness: \(gain)"
+            return
+        }
+        // The reading is an estimate, so round to 10 nits, or to 1 on a dim screen
+        let exact = white.nits * min(boostLevel, white.headroom)
+        let nits = exact < 100 ? exact.rounded() : (exact / 10).rounded() * 10
+        let note = boostLevel > white.headroom ? ", max" : ""
+        levelLabel.stringValue = String(format: "Brightness: %.0f nits (%@%@)", nits, gain, note)
     }
 
     // Starts the app at login with the boost off, like any other launch
@@ -730,12 +776,14 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc func setBoostLevel(_ sender: NSMenuItem) {
-        boostLevel = Double(sender.tag) / 100.0
+    // Fires on every step of a drag, so the screen follows the slider
+    @objc func levelSliderChanged(_ sender: NSSlider) {
+        // Steps of 0.1 keep the saved level and the label short
+        let level = (sender.doubleValue * 10).rounded() / 10
+        guard level != boostLevel || !shouldBeActive else { return }
+        boostLevel = level
         UserDefaults.standard.set(boostLevel, forKey: boostLevelKey)
-        for item in boostItems {
-            item.state = (item.tag == sender.tag) ? .on : .off
-        }
+        updateLevelLabel()
         if shouldBeActive {
             // Update in-place — no teardown, no flash
             for overlay in overlays.values {
