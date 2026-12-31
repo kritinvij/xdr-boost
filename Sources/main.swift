@@ -32,16 +32,22 @@ class Renderer: NSObject, MTKViewDelegate {
     }
 }
 
+/// The boost overlay for one XDR display.
+struct Overlay {
+    let window: NSWindow
+    let view: MTKView
+    let maxEDR: CGFloat
+}
+
 class XDRApp: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
-    var overlayWindow: NSWindow?
-    var boostView: MTKView?
+    // One overlay per XDR display, keyed by display ID. SDR displays never get one.
+    var overlays: [CGDirectDisplayID: Overlay] = [:]
     var device: MTLDevice!
-    var boostRenderer: Renderer?
-    var isActive = false
-    var shouldBeActive = false  // tracks user intent across sleep/lock cycles
+    // Shared by every overlay. MTKView.delegate is weak, so the app keeps it alive.
+    var renderer: Renderer!
+    var shouldBeActive = false  // tracks user intent across sleep/lock cycles and display changes
     var boostLevel: Double = 2.0
-    var maxEDR: CGFloat = 1.0
     var hotkeyRef: EventHotKeyRef?
     var watchdogTimer: Timer?
 
@@ -53,18 +59,18 @@ class XDRApp: NSObject, NSApplicationDelegate {
     var shortcutItem: NSMenuItem!
     var boostItems: [NSMenuItem] = []
 
+    var isActive: Bool { !overlays.isEmpty }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let dev = MTLCreateSystemDefaultDevice() else {
             fputs("No Metal device\n", stderr); exit(1)
         }
         device = dev
-        maxEDR = NSScreen.main?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0
-        guard maxEDR > 1.0 else {
-            fputs("Display doesn't support XDR\n", stderr); exit(1)
-        }
+        renderer = Renderer(device: dev)
 
         if CommandLine.arguments.count > 1, let v = Double(CommandLine.arguments[1]) {
-            boostLevel = min(max(v, 1.0), Double(maxEDR))
+            // The upper bound is applied per display, since each has its own EDR headroom.
+            boostLevel = max(v, 1.0)
         }
 
         setupStatusBar()
@@ -73,7 +79,31 @@ class XDRApp: NSObject, NSApplicationDelegate {
         observeScreenshots()
         fputs("XDR Boost ready — click menu bar icon or press Ctrl+Option+Cmd+V to toggle\n", stderr)
         fputs("Emergency kill: run `xdr-boost --kill` or press Ctrl+Option+Cmd+V\n", stderr)
-        fputs("Max EDR: \(maxEDR)x\n", stderr)
+        logDisplays()
+    }
+
+    // MARK: - Display selection
+
+    /// Displays with EDR headroom. SDR displays report 1.0 and can't be boosted.
+    func xdrScreens() -> [CGDirectDisplayID: NSScreen] {
+        var result: [CGDirectDisplayID: NSScreen] = [:]
+        for screen in NSScreen.screens where screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0 {
+            if let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID {
+                result[id] = screen
+            }
+        }
+        return result
+    }
+
+    func logDisplays() {
+        for screen in NSScreen.screens {
+            let edr = screen.maximumPotentialExtendedDynamicRangeColorComponentValue
+            let note = edr > 1.0 ? "" : " — no XDR, skipped"
+            fputs("Display \(screen.localizedName): max EDR \(edr)x\(note)\n", stderr)
+        }
+        if xdrScreens().isEmpty {
+            fputs("No XDR display connected — boost applies when one appears\n", stderr)
+        }
     }
 
     // MARK: - Global Hotkey (Ctrl+Option+Cmd+V)
@@ -110,9 +140,6 @@ class XDRApp: NSObject, NSApplicationDelegate {
 
     func setupStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        if let button = statusItem.button {
-            button.title = "☀"
-        }
 
         let menu = NSMenu()
 
@@ -153,6 +180,12 @@ class XDRApp: NSObject, NSApplicationDelegate {
         menu.addItem(quitItem)
 
         statusItem.menu = menu
+        updateStatusUI()
+    }
+
+    func updateStatusUI() {
+        statusItem.button?.title = shouldBeActive ? "\u{2600}\u{FE0E}" : "\u{2600}"
+        toggleItem.title = shouldBeActive ? "Turn Off" : "Turn On"
     }
 
     // MARK: - Watchdog & Display Changes
@@ -163,58 +196,65 @@ class XDRApp: NSObject, NSApplicationDelegate {
             self, selector: #selector(handleDisplayChange),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
 
-        // Watchdog: every 3 seconds, check if XDR should be on but overlay is dead
+        // Watchdog: every 3 seconds, make sure each XDR display has a visible overlay.
         // This handles sleep/wake, lid close/open, lock/unlock — all of them
         watchdogTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             guard let self = self, self.shouldBeActive, !self.suppressedForScreenshot else { return }
+            self.syncOverlays(context: "Watchdog")
+        }
+    }
 
-            if let window = self.overlayWindow {
-                // Window exists — just make sure it's visible and in front
-                if !window.isVisible {
-                    window.orderFrontRegardless()
-                    fputs("Watchdog — window restored\n", stderr)
+    /// Matches overlays to the connected XDR displays: drops overlays whose display
+    /// left, restores hidden ones, and creates missing ones. It never rebuilds an
+    /// existing overlay, because rebuilding makes the screen flash.
+    func syncOverlays(context: String) {
+        let screens = xdrScreens()
+        for (id, overlay) in overlays where screens[id] == nil {
+            overlay.window.orderOut(nil)
+            overlays[id] = nil
+            fputs("\(context) — overlay removed (display gone)\n", stderr)
+        }
+        for (id, screen) in screens {
+            if let overlay = overlays[id] {
+                if !overlay.window.isVisible {
+                    overlay.window.orderFrontRegardless()
+                    fputs("\(context) — overlay restored on \(screen.localizedName)\n", stderr)
                 }
             } else {
-                // Window is gone (nil) — need to fully recreate
-                self.isActive = false
-                self.maxEDR = NSScreen.main?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0
-                if self.maxEDR > 1.0 {
-                    self.activate()
-                    fputs("Watchdog — XDR recreated\n", stderr)
-                }
+                overlays[id] = makeOverlay(on: screen)
+                fputs("\(context) — overlay created on \(screen.localizedName)\n", stderr)
             }
         }
     }
 
     @objc func handleDisplayChange() {
-        maxEDR = NSScreen.main?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0
-        if isActive {
-            guard let screen = NSScreen.main, let window = overlayWindow else { return }
+        guard shouldBeActive else { return }
+        let screens = xdrScreens()
+        var needsSync = screens.keys.contains { overlays[$0] == nil }
 
-            // Only tear down / recreate when the screen frame actually changed
-            // (resolution or arrangement change). Brightness changes just update EDR
-            // headroom and should NOT destroy the overlay.
-            if window.frame != screen.frame {
-                deactivate()
-                if maxEDR > 1.0 && shouldBeActive {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                        self?.activate()
-                        fputs("Display changed — XDR refreshed\n", stderr)
-                    }
-                }
-            } else {
-                boostLevel = min(boostLevel, Double(maxEDR))
-                fputs("Display params changed — maxEDR: \(maxEDR)x\n", stderr)
-            }
+        // Rebuild only overlays whose display left or changed frame (resolution or
+        // arrangement). Brightness changes also fire this notification but keep the
+        // frame, so those overlays stay put and don't flash.
+        for (id, overlay) in overlays where screens[id].map({ $0.frame != overlay.window.frame }) ?? true {
+            overlay.window.orderOut(nil)
+            overlays[id] = nil
+            needsSync = true
+        }
+
+        guard needsSync else { return }
+        // Give the new display configuration a moment to settle before rebuilding
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self = self, self.shouldBeActive, !self.suppressedForScreenshot else { return }
+            self.syncOverlays(context: "Display changed")
         }
     }
 
     // MARK: - Screenshot suppression
     //
     // The overlay uses a `multiply` compositing filter, which can't be excluded
-    // from screen capture without turning the shot black (see activate()). So to
-    // keep screenshots looking normal we briefly hide the overlay while a capture
-    // is in progress, then restore it.
+    // from screen capture without turning the shot black (see makeOverlay). So to
+    // keep screenshots looking normal we briefly hide the overlays while a capture
+    // is in progress, then restore them.
     //
     // Detection: a non-consuming global key monitor watches for the system
     // screenshot shortcuts (⌘⇧3/4/5/6). Requires Input Monitoring permission.
@@ -235,9 +275,9 @@ class XDRApp: NSObject, NSApplicationDelegate {
     }
 
     func suppressForScreenshot() {
-        guard isActive, let window = overlayWindow, !suppressedForScreenshot else { return }
+        guard isActive, !suppressedForScreenshot else { return }
         suppressedForScreenshot = true
-        window.orderOut(nil)
+        for overlay in overlays.values { overlay.window.orderOut(nil) }
         fputs("Screenshot detected — overlay hidden\n", stderr)
         scheduleScreenshotRestore()
     }
@@ -291,18 +331,13 @@ class XDRApp: NSObject, NSApplicationDelegate {
         guard suppressedForScreenshot else { return }
         suppressedForScreenshot = false
         guard shouldBeActive else { return }
-        if overlayWindow != nil {
-            overlayWindow?.orderFrontRegardless()
-        } else {
-            activate()
-        }
-        fputs("Screenshot done — overlay restored\n", stderr)
+        syncOverlays(context: "Screenshot done")
     }
 
     // MARK: - Toggle
 
     @objc func toggleXDR() {
-        if isActive {
+        if shouldBeActive {
             shouldBeActive = false
             deactivate()
         } else {
@@ -316,10 +351,13 @@ class XDRApp: NSObject, NSApplicationDelegate {
         for item in boostItems {
             item.state = (item.tag == sender.tag) ? .on : .off
         }
-        if isActive, let view = boostView {
+        if shouldBeActive {
             // Update in-place — no teardown, no flash
-            view.clearColor = MTLClearColor(red: boostLevel, green: boostLevel, blue: boostLevel, alpha: 1.0)
-            view.draw()  // force immediate frame so there's no black gap
+            for overlay in overlays.values {
+                let level = min(boostLevel, Double(overlay.maxEDR))
+                overlay.view.clearColor = MTLClearColor(red: level, green: level, blue: level, alpha: 1.0)
+                overlay.view.draw()  // force immediate frame so there's no black gap
+            }
         } else {
             shouldBeActive = true
             activate()
@@ -328,10 +366,11 @@ class XDRApp: NSObject, NSApplicationDelegate {
 
     // MARK: - XDR Overlay
 
-    func activate() {
-        guard let screen = NSScreen.main else { return }
-
+    func makeOverlay(on screen: NSScreen) -> Overlay {
         let frame = screen.frame
+        let maxEDR = screen.maximumPotentialExtendedDynamicRangeColorComponentValue
+        let level = min(boostLevel, Double(maxEDR))
+
         let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
         window.level = .screenSaver
         window.backgroundColor = .clear
@@ -345,42 +384,43 @@ class XDRApp: NSObject, NSApplicationDelegate {
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
 
         // Single MTKView that both triggers EDR and provides the boost
-        let boostView = MTKView(frame: frame, device: device)
+        let boostView = MTKView(frame: NSRect(origin: .zero, size: frame.size), device: device)
         boostView.colorPixelFormat = .rgba16Float
         boostView.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
         boostView.layer?.isOpaque = false
         boostView.preferredFramesPerSecond = 10
-        boostView.clearColor = MTLClearColor(red: boostLevel, green: boostLevel, blue: boostLevel, alpha: 1.0)
+        boostView.clearColor = MTLClearColor(red: level, green: level, blue: level, alpha: 1.0)
         if let layer = boostView.layer as? CAMetalLayer {
             layer.wantsExtendedDynamicRangeContent = true
         }
-        boostRenderer = Renderer(device: device)
-        boostView.delegate = boostRenderer
+        boostView.delegate = renderer
 
         // Multiply compositing on the content view layer — composites with
         // the desktop content BEHIND the window, not within it
         boostView.wantsLayer = true
         window.contentView = boostView
         window.contentView?.layer?.compositingFilter = "multiply"
+        // Pin the window to this display's frame so it never drifts onto another screen
+        window.setFrame(frame, display: false)
         window.orderFrontRegardless()
-        overlayWindow = window
-        self.boostView = boostView
 
-        isActive = true
-        statusItem.button?.title = "☀︎"
-        toggleItem.title = "Turn Off"
-        fputs("XDR ON — \(boostLevel)x\n", stderr)
+        return Overlay(window: window, view: boostView, maxEDR: maxEDR)
+    }
+
+    func activate() {
+        syncOverlays(context: "XDR ON")
+        updateStatusUI()
+        if overlays.isEmpty {
+            fputs("XDR ON — no XDR display connected, boost applies when one appears\n", stderr)
+        } else {
+            fputs("XDR ON — \(boostLevel)x on \(overlays.count) display(s)\n", stderr)
+        }
     }
 
     func deactivate() {
-        overlayWindow?.orderOut(nil)
-        overlayWindow = nil
-        boostView = nil
-        boostRenderer = nil
-
-        isActive = false
-        statusItem.button?.title = "☀"
-        toggleItem.title = "Turn On"
+        for overlay in overlays.values { overlay.window.orderOut(nil) }
+        overlays.removeAll()
+        updateStatusUI()
         fputs("XDR OFF\n", stderr)
     }
 
