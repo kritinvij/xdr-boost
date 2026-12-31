@@ -55,6 +55,7 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var renderer: Renderer!
     var shouldBeActive = false  // tracks user intent across sleep/lock cycles and display changes
     var boostLevel: Double = 2.0
+    let boostLevelKey = "boostLevel"
     var hotkeyRef: EventHotKeyRef?
     var watchdogTimer: Timer?
     var overlayRefreshTimer: Timer?
@@ -79,7 +80,11 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         device = dev
         renderer = Renderer(device: dev)
 
-        // The level can sit anywhere on the command line, so `--on 3.0` and
+        // The last level picked from the menu survives relaunches
+        let saved = UserDefaults.standard.double(forKey: boostLevelKey)
+        if saved >= 1.0 { boostLevel = saved }
+
+        // A level on the command line overrides it for this run. It can sit anywhere on the command line, so `--on 3.0` and
         // `3.0 --on` both work. The upper bound is applied per display, since
         // each has its own EDR headroom.
         if let v = CommandLine.arguments.dropFirst().compactMap(Double.init).first {
@@ -536,6 +541,7 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func setBoostLevel(_ sender: NSMenuItem) {
         boostLevel = Double(sender.tag) / 100.0
+        UserDefaults.standard.set(boostLevel, forKey: boostLevelKey)
         for item in boostItems {
             item.state = (item.tag == sender.tag) ? .on : .off
         }
