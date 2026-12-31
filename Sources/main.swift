@@ -1,6 +1,7 @@
 import Cocoa
 import MetalKit
 import Carbon.HIToolbox
+import ServiceManagement
 
 // MARK: - Kill switch: `xdr-boost --kill` terminates any running instance
 if CommandLine.arguments.contains("--kill") || CommandLine.arguments.contains("-k") {
@@ -64,6 +65,7 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var didRequestScreenshotPermission = false
     var screenshotPermissionWatch: Timer?
     var screenshotPermissionItem: NSMenuItem!
+    var loginItem: NSMenuItem!
     var suppressedForScreenshot = false
     var screenshotRestoreTimer: Timer?
 
@@ -209,6 +211,12 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         screenshotPermissionItem.target = self
         menu.addItem(screenshotPermissionItem)
 
+        // Login items need an app bundle, so a bare CLI binary hides this item
+        loginItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLoginItem), keyEquivalent: "")
+        loginItem.target = self
+        loginItem.isHidden = Bundle.main.bundleIdentifier == nil
+        menu.addItem(loginItem)
+
         let quitItem = NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
@@ -222,6 +230,21 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Picks up access granted while running
         observeScreenshots()
         screenshotPermissionItem.isHidden = screenshotTap != nil
+        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+    }
+
+    // Starts the app at login with the boost off, like any other launch
+    @objc func toggleLoginItem() {
+        do {
+            if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
+            }
+        } catch {
+            fputs("Login item toggle failed: \(error)\n", stderr)
+        }
+        fputs("Login item: \(SMAppService.mainApp.status == .enabled ? "on" : "off")\n", stderr)
     }
 
     func updateStatusUI() {
