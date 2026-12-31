@@ -46,7 +46,7 @@ struct Overlay {
     let maxEDR: CGFloat
 }
 
-class XDRApp: NSObject, NSApplicationDelegate {
+class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
     // One overlay per XDR display, keyed by display ID. SDR displays never get one.
     var overlays: [CGDirectDisplayID: Overlay] = [:]
@@ -59,7 +59,10 @@ class XDRApp: NSObject, NSApplicationDelegate {
     var watchdogTimer: Timer?
     var overlayRefreshTimer: Timer?
 
-    var screenshotMonitor: Any?
+    var screenshotTap: CFMachPort?
+    var didRequestScreenshotPermission = false
+    var screenshotPermissionWatch: Timer?
+    var screenshotPermissionItem: NSMenuItem!
     var suppressedForScreenshot = false
     var screenshotRestoreTimer: Timer?
 
@@ -85,6 +88,9 @@ class XDRApp: NSObject, NSApplicationDelegate {
         registerGlobalHotkey()
         observeSleepWake()
         observeScreenshots()
+        if screenshotTap == nil {
+            fputs("Screenshot detection needs Input Monitoring access (System Settings > Privacy & Security > Input Monitoring)\n", stderr)
+        }
         fputs("XDR Boost ready — click menu bar icon or press Ctrl+Option+Cmd+V to toggle\n", stderr)
         fputs("Emergency kill: run `xdr-boost --kill` or press Ctrl+Option+Cmd+V\n", stderr)
         logDisplays()
@@ -183,12 +189,25 @@ class XDRApp: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
+        // Shown only while screenshot detection lacks Input Monitoring access
+        screenshotPermissionItem = NSMenuItem(
+            title: "Allow Screenshot Hiding…", action: #selector(requestScreenshotPermission), keyEquivalent: "")
+        screenshotPermissionItem.target = self
+        menu.addItem(screenshotPermissionItem)
+
         let quitItem = NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
+        menu.delegate = self
         statusItem.menu = menu
         updateStatusUI()
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        // Picks up access granted while running
+        observeScreenshots()
+        screenshotPermissionItem.isHidden = screenshotTap != nil
     }
 
     func updateStatusUI() {
@@ -321,21 +340,94 @@ class XDRApp: NSObject, NSApplicationDelegate {
     // keep screenshots looking normal we briefly hide the overlays while a capture
     // is in progress, then restore them.
     //
-    // Detection: a non-consuming global key monitor watches for the system
-    // screenshot shortcuts (⌘⇧3/4/5/6). Requires Input Monitoring permission.
+    // Detection: a listen-only event tap watches for the system screenshot
+    // shortcuts (⌘⇧3/4/5/6, with or without ⌃ for the clipboard). A listen-only
+    // tap needs Input Monitoring access. An NSEvent global key monitor needs
+    // Accessibility instead, and it installs without access but never receives
+    // events. Creating the tap fails without access, so a live tap doubles as
+    // the permission check.
 
     func observeScreenshots() {
-        // keyCodes: 3 = 20, 4 = 21, 5 = 23, 6 = 22
-        let shotKeys: Set<UInt16> = [20, 21, 23, 22]
-        screenshotMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self = self else { return }
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            if flags == [.command, .shift] && shotKeys.contains(event.keyCode) {
-                self.suppressForScreenshot()
+        // Only create the tap once access exists, so launching never prompts.
+        guard screenshotTap == nil,
+              CGPreflightListenEventAccess() || AXIsProcessTrusted() else { return }
+        let keyDownMask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .tailAppendEventTap,
+            options: .listenOnly,
+            eventsOfInterest: keyDownMask,
+            callback: { _, type, event, userInfo in
+                if let userInfo {
+                    let app = Unmanaged<XDRApp>.fromOpaque(userInfo).takeUnretainedValue()
+                    app.handleScreenshotTapEvent(type: type, event: event)
+                }
+                return Unmanaged.passUnretained(event)
+            },
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else { return }
+        let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        screenshotTap = tap
+        fputs("Screenshot detection on\n", stderr)
+    }
+
+    func handleScreenshotTapEvent(type: CGEventType, event: CGEvent) {
+        switch type {
+        case .tapDisabledByTimeout, .tapDisabledByUserInput:
+            // macOS turns off a tap whose callback stalls, so switch it back on
+            if let screenshotTap {
+                CGEvent.tapEnable(tap: screenshotTap, enable: true)
+            }
+        case .keyDown:
+            // keyCodes: 3 = 20, 4 = 21, 5 = 23, 6 = 22
+            let shotKeys: Set<Int64> = [20, 21, 23, 22]
+            let flags = event.flags
+            if flags.contains(.maskCommand), flags.contains(.maskShift),
+               !flags.contains(.maskAlternate),
+               shotKeys.contains(event.getIntegerValueField(.keyboardEventKeycode)) {
+                suppressForScreenshot()
+            }
+        default:
+            break
+        }
+    }
+
+    /// Asks for Input Monitoring the first time boost turns on, since hiding
+    /// the boost for screenshots only matters then. macOS shows its prompt
+    /// once per app, so the menu item is the way in after that.
+    func requestScreenshotPermissionIfNeeded() {
+        guard screenshotTap == nil, !didRequestScreenshotPermission else { return }
+        didRequestScreenshotPermission = true
+        _ = CGRequestListenEventAccess()
+        watchForScreenshotPermission()
+    }
+
+    /// Starts detection as soon as access is granted in System Settings.
+    /// Gives up after two minutes.
+    func watchForScreenshotPermission() {
+        screenshotPermissionWatch?.invalidate()
+        var checks = 0
+        screenshotPermissionWatch = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            checks += 1
+            self.observeScreenshots()
+            if self.screenshotTap != nil || checks >= 60 {
+                timer.invalidate()
+                self.screenshotPermissionWatch = nil
             }
         }
-        if screenshotMonitor == nil {
-            fputs("Could not install screenshot monitor (grant Input Monitoring permission)\n", stderr)
+    }
+
+    @objc func requestScreenshotPermission() {
+        // Adds the app to the Input Monitoring list (prompting once), then
+        // opens that pane so the user can switch it on.
+        didRequestScreenshotPermission = true
+        _ = CGRequestListenEventAccess()
+        watchForScreenshotPermission()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+            NSWorkspace.shared.open(url)
         }
     }
 
@@ -494,6 +586,7 @@ class XDRApp: NSObject, NSApplicationDelegate {
         syncOverlays(context: "XDR ON")
         startWatchdog()
         updateStatusUI()
+        requestScreenshotPermissionIfNeeded()
         if overlays.isEmpty {
             fputs("XDR ON — no XDR display connected, boost applies when one appears\n", stderr)
         } else {
