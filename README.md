@@ -23,14 +23,16 @@ This fork has more controls:
 
 - The app starts with the boost on, so a login item brings it back after a restart. `xdr-boost --off` starts it off. A level such as `1.5` can go before or after the flag.
 - Pause on Battery, on by default, turns the boost off while the Mac runs on battery. It turns the boost back on with power, unless you turned it off yourself.
-- The last level picked from the menu survives a restart. A level on the command line overrides it for that run.
+- A slider in the menu sets the boost level. On the built-in display, its label shows the boosted white in nits, such as "Brightness: 690 nits (3×)".
+- The nits are an estimate from the panel's backlight level. Each screen can go only so far above standard white, a limit called its headroom. If the slider goes past the headroom, light grays turn white. The label then adds "max".
+- The last slider level survives a restart. A level on the command line overrides it for that run.
 - Start at Login appears in the menu on macOS 13 or later, when you install with `make install-app`. A bare binary from `make build` hides it, because login items need an app bundle.
 
-Most changes in these two lists come from zooltar/xdr-boost. The rest come from ClemCreator/xdr-boost and from upstream pull requests. Each ported commit names its source.
+Several changes in these two lists come from zooltar/xdr-boost. Others come from ClemCreator/xdr-boost and from upstream pull requests. Each ported commit names its source.
 
 ### macOS 26 and earlier
 
-Each XDR display gets an overlay, an invisible window that multiplies the brightness of everything under it. The menu levels run from 1.5x to 4x.
+Each XDR display gets an overlay, an invisible window that multiplies the brightness of everything under it. The slider runs from 1x to 4x.
 
 The app asks for Input Monitoring the first time the boost turns on. It uses that access to spot screenshot shortcuts, so it can hide the overlay from screenshots.
 
@@ -40,7 +42,7 @@ On macOS 27, the overlay can't lift pixels above standard white, so the screen s
 
 - Each XDR display gets an invisible 1-point square in its bottom-left corner. The square unlocks the extra brightness range.
 - The app scales the display's gamma table, the color curve applied to everything on screen. Full-screen video gets the boost too.
-- The menu lists Low, Medium, High, and Max. On the command line, a level can be 1.0 to 3.0.
+- The slider and the command line both take a level from 1.0 to 3.0. The level multiplies the screen's light, so 2x roughly doubles the nits until the headroom runs out.
 - Screenshots don't include the boost, so the app never asks for Input Monitoring.
 - macOS puts the original gamma table back when the app quits, even after a crash.
 - `--multiply` forces the overlay method, to check whether a later macOS release lets the overlay brighten the screen.
