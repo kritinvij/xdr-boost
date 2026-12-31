@@ -6,6 +6,7 @@ APP_DIR = $(BUILD_DIR)/$(APP_NAME).app
 APPLICATIONS ?= /Applications
 INSTALLED_APP = $(APPLICATIONS)/$(APP_NAME).app
 ICON = $(BUILD_DIR)/AppIcon.icns
+LSREGISTER = /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
 .PHONY: build install uninstall clean launch-agent remove-agent app install-app uninstall-app
 
@@ -46,6 +47,10 @@ install-app: app
 	@sleep 1
 	ditto "$(APP_DIR)" "$(INSTALLED_APP)"
 	codesign --verify "$(INSTALLED_APP)"
+	@# ditto keeps the bundle's old date, so launchers such as Raycast can keep
+	@# showing a cached icon. A new date and a re-register prompt a refresh.
+	touch "$(INSTALLED_APP)"
+	-$(LSREGISTER) -f "$(INSTALLED_APP)"
 	@# Spotlight can skip a freshly replaced bundle for minutes, which hides it
 	@# from Spotlight and Raycast app search
 	-mdimport "$(INSTALLED_APP)"
