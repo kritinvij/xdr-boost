@@ -86,9 +86,9 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let saved = UserDefaults.standard.double(forKey: boostLevelKey)
         if saved >= 1.0 { boostLevel = saved }
 
-        // A level on the command line overrides it for this run. It can sit anywhere on the command line, so `--on 3.0` and
-        // `3.0 --on` both work. The upper bound is applied per display, since
-        // each has its own EDR headroom.
+        // A level on the command line overrides it for this run. It can sit
+        // anywhere, so `--on 3.0` and `3.0 --on` both work. The upper bound is
+        // applied per display, since each has its own EDR headroom.
         if let v = CommandLine.arguments.dropFirst().compactMap(Double.init).first {
             boostLevel = max(v, 1.0)
         }
@@ -211,10 +211,15 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         screenshotPermissionItem.target = self
         menu.addItem(screenshotPermissionItem)
 
-        // Login items need an app bundle, so a bare CLI binary hides this item
+        // Login items need an app bundle and macOS 13, so a bare CLI binary or
+        // an older macOS hides this item
         loginItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLoginItem), keyEquivalent: "")
         loginItem.target = self
-        loginItem.isHidden = Bundle.main.bundleIdentifier == nil
+        if #available(macOS 13, *) {
+            loginItem.isHidden = Bundle.main.bundleIdentifier == nil
+        } else {
+            loginItem.isHidden = true
+        }
         menu.addItem(loginItem)
 
         let quitItem = NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q")
@@ -230,11 +235,14 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Picks up access granted while running
         observeScreenshots()
         screenshotPermissionItem.isHidden = screenshotTap != nil
-        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        if #available(macOS 13, *) {
+            loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        }
     }
 
     // Starts the app at login with the boost off, like any other launch
     @objc func toggleLoginItem() {
+        guard #available(macOS 13, *) else { return }
         do {
             if SMAppService.mainApp.status == .enabled {
                 try SMAppService.mainApp.unregister()
