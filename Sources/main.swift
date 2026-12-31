@@ -2,6 +2,7 @@ import Cocoa
 import MetalKit
 import Carbon.HIToolbox
 import ServiceManagement
+import IOKit.ps
 
 // MARK: - Kill switch: `xdr-boost --kill` terminates any running instance
 if CommandLine.arguments.contains("--kill") || CommandLine.arguments.contains("-k") {
@@ -54,8 +55,9 @@ let usesGamma = !CommandLine.arguments.contains("--multiply")
 /// when the process exits, even after a crash or `kill -9`, so only turning the
 /// boost off needs an explicit restore.
 final class GammaBoost {
-    // Entries above 1.0 reach into the EDR headroom. Gains above 1.6 are untested.
-    static let maxGain = 1.6
+    // Entries above 1.0 reach into the EDR headroom. Gains up to 3.0 looked
+    // right in a visual test at 80% brightness with 5.35x headroom.
+    static let maxGain = 3.0
     static let sampleCount = 256
     let display: CGDirectDisplayID
     private let original: [[CGGammaValue]]
@@ -126,12 +128,21 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Shared by every overlay. MTKView.delegate is weak, so the app keeps it alive.
     var renderer: Renderer!
     var shouldBeActive = false  // tracks user intent across sleep/lock cycles and display changes
-    var boostLevel: Double = usesGamma ? 1.5 : 2.0
+    var boostLevel: Double = usesGamma ? 2.2 : 2.0
     // The two methods use different scales, so each keeps its own saved level
     let boostLevelKey = usesGamma ? "gammaGain" : "boostLevel"
     var hotkeyRef: EventHotKeyRef?
     var watchdogTimer: Timer?
     var overlayRefreshTimer: Timer?
+
+    // The boost drives the backlight hard, so it pauses on battery by default.
+    // `resumeOnPower` records that the pause, not the user, turned it off.
+    let pauseOnBatteryKey = "pauseOnBattery"
+    var pauseOnBattery = true
+    var resumeOnPower = false
+    var wasOnBattery = false
+    var powerSource: CFRunLoopSource?
+    var pauseOnBatteryItem: NSMenuItem!
 
     var screenshotTap: CFMachPort?
     var didRequestScreenshotPermission = false
@@ -159,9 +170,9 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if saved >= 1.0 { boostLevel = usesGamma ? min(saved, GammaBoost.maxGain) : saved }
 
         // A level on the command line overrides it for this run. It can sit
-        // anywhere, so `--on 3.0` and `3.0 --on` both work. The upper bound is
+        // anywhere, so `--off 2.2` and `2.2 --off` both work. The upper bound is
         // applied per display, since each has its own EDR headroom. In gamma
-        // mode the level is the table gain, from 1.0 to 1.6.
+        // mode the level is the table gain, from 1.0 to 3.0.
         if let v = CommandLine.arguments.dropFirst().compactMap(Double.init).first {
             boostLevel = usesGamma ? min(max(v, 1.0), GammaBoost.maxGain) : max(v, 1.0)
         }
@@ -178,12 +189,68 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         fputs("Emergency kill: run `xdr-boost --kill` or press Ctrl+Option+Cmd+V\n", stderr)
         logDisplays()
 
-        // `--on` starts with the boost on, for login items and scripts. Without
-        // it the app starts off, so a reboot always gives a normal screen.
-        if CommandLine.arguments.contains("--on") {
+        // The boost starts on, so a login item brings it back after a restart.
+        // `--off` starts it off. Ctrl+Option+Cmd+V or `--kill` still turns it
+        // off, and on macOS 27 a crash restores the gamma table.
+        if !CommandLine.arguments.contains("--off") {
             shouldBeActive = true
             activate()
         }
+
+        if UserDefaults.standard.object(forKey: pauseOnBatteryKey) != nil {
+            pauseOnBattery = UserDefaults.standard.bool(forKey: pauseOnBatteryKey)
+        }
+        observePowerSource()
+        handlePowerChange(force: true)
+    }
+
+    // MARK: - Battery
+
+    var onBattery: Bool {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let type = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() else { return false }
+        return (type as String) == kIOPSBatteryPowerValue
+    }
+
+    func observePowerSource() {
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        guard let source = IOPSNotificationCreateRunLoopSource({ context in
+            guard let context else { return }
+            Unmanaged<XDRApp>.fromOpaque(context).takeUnretainedValue().handlePowerChange()
+        }, context)?.takeRetainedValue() else { return }
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        powerSource = source
+    }
+
+    /// Pauses the boost when the Mac switches to battery, and resumes it on
+    /// power only if the pause turned it off. It acts on switches only, so
+    /// turning the boost on by hand while on battery sticks until the next switch.
+    func handlePowerChange(force: Bool = false) {
+        let battery = onBattery
+        guard force || battery != wasOnBattery else { return }
+        wasOnBattery = battery
+        if pauseOnBattery && battery {
+            // Moving the power cable between a charger and a monitor reports
+            // battery for under a second, so wait before pausing to avoid a flash
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self, self.pauseOnBattery, self.onBattery, self.shouldBeActive else { return }
+                self.shouldBeActive = false
+                self.deactivate()
+                self.resumeOnPower = true
+                self.updateStatusUI()
+                fputs("On battery — boost paused\n", stderr)
+            }
+        } else if resumeOnPower {
+            shouldBeActive = true
+            activate()
+            fputs("Boost resumed\n", stderr)
+        }
+    }
+
+    @objc func togglePauseOnBattery() {
+        pauseOnBattery.toggle()
+        UserDefaults.standard.set(pauseOnBattery, forKey: pauseOnBatteryKey)
+        handlePowerChange(force: true)
     }
 
     // MARK: - Display selection
@@ -263,10 +330,10 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Gamma gains scale the display's color curve, so they aren't brightness multiples
         let levels: [(String, Double)] = usesGamma ? [
-            ("Low", 1.1),
-            ("Medium", 1.25),
-            ("High", 1.5),
-            ("Max", 1.6),
+            ("Low", 1.3),
+            ("Medium", 1.6),
+            ("High", 2.2),
+            ("Max", 3.0),
         ] : [
             ("1.5x — Subtle", 1.5),
             ("2.0x — Normal", 2.0),
@@ -302,6 +369,10 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(loginItem)
 
+        pauseOnBatteryItem = NSMenuItem(title: "Pause on Battery", action: #selector(togglePauseOnBattery), keyEquivalent: "")
+        pauseOnBatteryItem.target = self
+        menu.addItem(pauseOnBatteryItem)
+
         let quitItem = NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
@@ -318,6 +389,7 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if #available(macOS 13, *) {
             loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         }
+        pauseOnBatteryItem.state = pauseOnBattery ? .on : .off
     }
 
     // Starts the app at login with the boost off, like any other launch
@@ -337,7 +409,7 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func updateStatusUI() {
         statusItem.button?.title = shouldBeActive ? "\u{2600}\u{FE0E}" : "\u{2600}"
-        toggleItem.title = shouldBeActive ? "Turn Off" : "Turn On"
+        toggleItem.title = shouldBeActive ? "Turn Off" : (resumeOnPower ? "Turn On (Paused on Battery)" : "Turn On")
     }
 
     // MARK: - Watchdog & Display Changes
@@ -758,6 +830,7 @@ class XDRApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func activate() {
+        resumeOnPower = false
         syncOverlays(context: "XDR ON")
         startWatchdog()
         updateStatusUI()
