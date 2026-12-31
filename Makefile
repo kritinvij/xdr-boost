@@ -46,6 +46,9 @@ install-app: app
 	@sleep 1
 	ditto "$(APP_DIR)" "$(INSTALLED_APP)"
 	codesign --verify "$(INSTALLED_APP)"
+	@# Spotlight can skip a freshly replaced bundle for minutes, which hides it
+	@# from Spotlight and Raycast app search
+	-mdimport "$(INSTALLED_APP)"
 	open "$(INSTALLED_APP)"
 
 uninstall-app:
