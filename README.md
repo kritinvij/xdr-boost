@@ -8,14 +8,26 @@ Unlocks the full brightness of your Liquid Retina XDR display beyond the standar
 
 This fork boosts every connected XDR display, whichever display is the main one. Upstream xdr-boost checks only the main display, so it quits with "Display doesn't support XDR" when an external SDR monitor is the main display.
 
-Each XDR display gets its own overlay. An SDR display gets none, because it has no brightness range above standard white. While the boost is on, a watchdog checks every 3 seconds for displays that connect, disconnect, or wake from sleep.
+Each XDR display gets its own overlay, the invisible window that raises its brightness. An SDR display gets none, because it has no brightness range above standard white. While the boost is on, a watchdog checks every 3 seconds for displays that connect, disconnect, or wake from sleep.
 
-The fork also has these changes. Most come from zooltar/xdr-boost. Each ported commit names its source.
+The app asks for Input Monitoring the first time the boost turns on. It uses that access to spot screenshot shortcuts, so it can keep the boost out of screenshots.
 
-- The app uses about 0.1% CPU and 17 MB with one XDR display, because each overlay draws a 16x16 frame twice a second.
-- The app keeps the boost out of screenshots. It watches for screenshot shortcuts with an event tap, so it needs Input Monitoring. It asks the first time the boost turns on.
-- `--kill` stops only processes named xdr-boost. A second copy exits at launch.
+Compared with upstream, this fork uses fewer resources and is more reliable:
+
+- The app uses about 0.1% CPU and 17 MB with one XDR display on an M2 Pro MacBook Pro. Upstream draws a full-screen frame 10 times a second. On the same Mac, it used about 1% CPU and 147 MB.
+- `--kill` matches the process name exactly, so it leaves other programs alone.
+- Only one copy runs at a time.
 - The boost comes back right after wake or unlock.
+- The overlay sits at the top window level, so it also covers windows from third-party input methods.
+- The launch agent from `make launch-agent` restarts the app after a crash. It stays stopped after Quit or `--kill`.
+
+This fork has more controls:
+
+- `xdr-boost --on` starts with the boost on. Without the flag, the app starts with the boost off. A level such as `3.0` can go before or after the flag.
+- The last level picked from the menu survives a restart. A level on the command line overrides it for that run.
+- Start at Login appears in the menu on macOS 13 or later, when you install with `make install-app`. A bare binary from `make build` hides it, because login items need an app bundle.
+
+Most changes in these two lists come from zooltar/xdr-boost. The rest come from ClemCreator/xdr-boost and from pull requests still open on upstream. Each ported commit names its source.
 
 ### Install as an app
 
