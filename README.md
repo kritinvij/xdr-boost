@@ -4,6 +4,31 @@ Free and open-source XDR brightness booster for MacBook Pro. Like [Vivid](https:
 
 Unlocks the full brightness of your Liquid Retina XDR display beyond the standard SDR limit. Your MacBook Pro can go up to 1600 nits — this tool lets you use it.
 
+## About this fork
+
+This fork boosts every connected XDR display, whichever display is the main one. Upstream xdr-boost checks only the main display, so it quits with "Display doesn't support XDR" when an external SDR monitor is the main display.
+
+Each XDR display gets its own overlay. An SDR display gets none, because it has no brightness range above standard white. A watchdog checks every 3 seconds for displays that connect, disconnect, or wake from sleep.
+
+### Pull in upstream changes
+
+Run these commands from a clone of this fork to list the upstream commits it lacks:
+
+```bash
+git remote add upstream https://github.com/levelsio/xdr-boost.git
+git fetch upstream
+git log --oneline main..upstream/main
+```
+
+Read each listed commit, then merge and build:
+
+```bash
+git merge upstream/main
+make build
+```
+
+Run `.build/xdr-boost` with an external monitor as the main display. Press Ctrl+Option+Cmd+V, then check that the built-in screen gets brighter. If it does, run `git push`.
+
 ## Features
 
 - Boosts screen brightness beyond the standard 500 nit SDR limit using XDR hardware
