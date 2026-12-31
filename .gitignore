@@ -1,2 +1,5 @@
 .DS_Store
 .build/XDR Boost.app/
+.build/AppIcon.icns
+.build/AppIcon.iconset/
+.build/make-icon

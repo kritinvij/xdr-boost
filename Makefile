@@ -5,6 +5,7 @@ APP_NAME = XDR Boost
 APP_DIR = $(BUILD_DIR)/$(APP_NAME).app
 APPLICATIONS ?= /Applications
 INSTALLED_APP = $(APPLICATIONS)/$(APP_NAME).app
+ICON = $(BUILD_DIR)/AppIcon.icns
 
 .PHONY: build install uninstall clean launch-agent remove-agent app install-app uninstall-app
 
@@ -23,11 +24,20 @@ uninstall: remove-agent
 # Wraps the binary in an app bundle with an ad-hoc signature. Menu bar managers
 # such as Hidden Bar need a bundle ID to keep the icon visible, and privacy
 # permissions such as Input Monitoring attach to the app.
-app: build
-	@mkdir -p "$(APP_DIR)/Contents/MacOS"
+app: build $(ICON)
+	@mkdir -p "$(APP_DIR)/Contents/MacOS" "$(APP_DIR)/Contents/Resources"
 	cp $(BUILD_DIR)/$(BINARY) "$(APP_DIR)/Contents/MacOS/$(BINARY)"
 	cp Info.plist "$(APP_DIR)/Contents/Info.plist"
+	cp $(ICON) "$(APP_DIR)/Contents/Resources/AppIcon.icns"
 	codesign --force -s - "$(APP_DIR)"
+
+# The icon is drawn from code, so the repo carries no binary image to conflict
+# on during upstream merges. It rebuilds only when the drawing code changes.
+$(ICON): tools/make-icon.swift
+	@mkdir -p $(BUILD_DIR)
+	swiftc -O -o $(BUILD_DIR)/make-icon tools/make-icon.swift
+	$(BUILD_DIR)/make-icon $(BUILD_DIR)/AppIcon.iconset
+	iconutil -c icns -o $@ $(BUILD_DIR)/AppIcon.iconset
 
 # Quits any running copy by exact process name, copies the bundle over the installed one, and opens
 # it. macOS 27 hides menu bar icons of apps outside /Applications.
